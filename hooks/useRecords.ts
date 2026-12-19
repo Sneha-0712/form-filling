@@ -1,96 +1,48 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
 import type { FormValues, PersonRecord } from "@/types/record";
-import { normalizeMobile } from "@/lib/validation";
-
-const STORAGE_KEY = "form-data-manager:records";
-
-function createId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-function isPersonRecord(value: unknown): value is PersonRecord {
-  if (!value || typeof value !== "object") return false;
-  const r = value as Record<string, unknown>;
-  return (
-    typeof r.id === "string" &&
-    typeof r.name === "string" &&
-    typeof r.age === "number" &&
-    typeof r.mobile === "string" &&
-    typeof r.address === "string"
-  );
-}
-
-function toRecordData(values: FormValues) {
-  return {
-    name: values.name.trim(),
-    age: Number(values.age),
-    mobile: normalizeMobile(values.mobile.trim()),
-    address: values.address.trim(),
-  };
-}
+import { ApiError, recordsApi } from "@/lib/records-client";
 
 /**
- * Keeps records in React state and mirrors them to localStorage.
- * Loading happens after mount so server and client render the same markup.
+ * Admin-side records state. Starts with the records the server rendered,
+ * then keeps the list in sync after every update and delete.
+ * If the admin session has expired, sends the browser back to the login page.
  */
-export function useRecords() {
-  const [records, setRecords] = useState<PersonRecord[]>([]);
-  const [isLoaded, setIsLoaded] = useState(false);
+export function useRecords(initialRecords: PersonRecord[]) {
+  const [records, setRecords] = useState<PersonRecord[]>(initialRecords);
 
-  // Load once on the client.
-  useEffect(() => {
+  const guard = useCallback(async <T,>(action: () => Promise<T>): Promise<T> => {
     try {
-      const stored = window.localStorage.getItem(STORAGE_KEY);
-      if (stored) {
-        const parsed: unknown = JSON.parse(stored);
-        if (Array.isArray(parsed)) setRecords(parsed.filter(isPersonRecord));
+      return await action();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        window.location.assign("/admin/login");
       }
-    } catch (error) {
-      console.error("Could not read saved records:", error);
-    } finally {
-      setIsLoaded(true);
+      throw error;
     }
   }, []);
 
-  // Persist on every change (only after the initial load, so we never
-  // overwrite saved data with the empty initial array).
-  useEffect(() => {
-    if (!isLoaded) return;
-    try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(records));
-    } catch (error) {
-      console.error("Could not save records:", error);
-    }
-  }, [records, isLoaded]);
+  const reload = useCallback(async () => {
+    setRecords(await guard(recordsApi.list));
+  }, [guard]);
 
-  const addRecord = useCallback((values: FormValues): PersonRecord => {
-    const record: PersonRecord = {
-      id: createId(),
-      ...toRecordData(values),
-      createdAt: Date.now(),
-    };
-    setRecords((prev) => [...prev, record]);
-    return record;
-  }, []);
+  const updateRecord = useCallback(
+    async (id: string, values: FormValues) => {
+      const updated = await guard(() => recordsApi.update(id, values));
+      setRecords((prev) => prev.map((r) => (r.id === id ? updated : r)));
+      return updated;
+    },
+    [guard],
+  );
 
-  const updateRecord = useCallback((id: string, values: FormValues) => {
-    setRecords((prev) =>
-      prev.map((record) =>
-        record.id === id
-          ? { ...record, ...toRecordData(values), updatedAt: Date.now() }
-          : record,
-      ),
-    );
-  }, []);
+  const deleteRecord = useCallback(
+    async (id: string) => {
+      await guard(() => recordsApi.remove(id));
+      setRecords((prev) => prev.filter((r) => r.id !== id));
+    },
+    [guard],
+  );
 
-  const deleteRecord = useCallback((id: string) => {
-    setRecords((prev) => prev.filter((record) => record.id !== id));
-  }, []);
-
-  return { records, isLoaded, addRecord, updateRecord, deleteRecord };
+  return { records, reload, updateRecord, deleteRecord };
 }

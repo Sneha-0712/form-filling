@@ -15,7 +15,8 @@ interface RecordFormProps {
   /** Values to start with – the selected row while editing, otherwise empty. */
   initialValues?: FormValues;
   isEditing: boolean;
-  onSubmit: (values: FormValues) => void;
+  /** Resolves true when the record was saved, so the form can clear. */
+  onSubmit: (values: FormValues) => Promise<boolean>;
   onCancelEdit: () => void;
 }
 
@@ -28,6 +29,7 @@ export default function RecordForm({
   const [values, setValues] = useState<FormValues>(initialValues);
   const [errors, setErrors] = useState<FormErrors>({});
   const [touched, setTouched] = useState<Partial<Record<Field, boolean>>>({});
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   const handleChange = (
     event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>,
@@ -63,8 +65,9 @@ export default function RecordForm({
     setTouched({});
   };
 
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isSubmitting) return;
     const nextErrors = validateForm(values);
     setErrors(nextErrors);
     setTouched({ name: true, age: true, mobile: true, address: true });
@@ -76,8 +79,11 @@ export default function RecordForm({
       return;
     }
 
-    onSubmit(values);
-    resetForm();
+    setIsSubmitting(true);
+    const saved = await onSubmit(values);
+    setIsSubmitting(false);
+    // Keep what the user typed if saving failed, so they can retry.
+    if (saved) resetForm();
   };
 
   const handleReset = () => {
@@ -205,7 +211,8 @@ export default function RecordForm({
 
         <button
           type="submit"
-          className={`inline-flex items-center justify-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold text-white shadow-md transition duration-200 hover:-translate-y-0.5 hover:shadow-lg focus-visible:outline-none focus-visible:ring-4 active:translate-y-0 active:scale-[0.98] ${
+          disabled={isSubmitting}
+          className={`inline-flex items-center justify-center gap-2 rounded-xl px-6 py-2.5 text-sm font-semibold text-white shadow-md transition duration-200 hover:-translate-y-0.5 hover:shadow-lg focus-visible:outline-none focus-visible:ring-4 active:translate-y-0 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-70 ${
             isEditing
               ? "bg-amber-500 shadow-amber-500/25 hover:bg-amber-600 focus-visible:ring-amber-200"
               : "bg-indigo-600 shadow-indigo-600/25 hover:bg-indigo-700 focus-visible:ring-indigo-200"
@@ -218,7 +225,7 @@ export default function RecordForm({
               <path strokeLinecap="round" strokeLinejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
             )}
           </svg>
-          {isEditing ? "Update Record" : "Submit"}
+          {isSubmitting ? "Saving…" : isEditing ? "Update Record" : "Submit"}
         </button>
       </div>
     </form>
