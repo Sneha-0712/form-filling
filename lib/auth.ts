@@ -1,93 +1,87 @@
 import "server-only";
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { cookies } from "next/headers";
+import { getDb } from "@/lib/db";
+import { hashPassword, verifyPassword } from "@/lib/password";
 
 /**
- * Single-admin authentication.
+ * Admin authentication backed by the database.
  *
- * The username and password come from ADMIN_USERNAME / ADMIN_PASSWORD in
- * .env.local. After a successful login the browser gets an httpOnly cookie
- * holding a signed, expiring token. The signing key includes the password,
- * so changing ADMIN_PASSWORD logs out every existing session.
+ * - Accounts live in public.admin_users (scrypt password hashes).
+ * - A login creates a row in public.admin_sessions. The browser gets a random
+ *   token in an httpOnly cookie; the database stores only its SHA-256 hash.
+ * - Logging out deletes the session row, so the cookie stops working at once.
  */
 
 export const SESSION_COOKIE = "admin_session";
 const SESSION_TTL_SECONDS = 60 * 60 * 8; // 8 hours
 
 export interface AdminSession {
+  userId: string;
   username: string;
 }
 
-export class AuthConfigError extends Error {}
-
-function getConfig() {
-  const username = process.env.ADMIN_USERNAME;
-  const password = process.env.ADMIN_PASSWORD;
-  const secret = process.env.ADMIN_SESSION_SECRET;
-  if (!username || !password || !secret || secret.length < 32) {
-    throw new AuthConfigError(
-      "Admin login is not configured. Set ADMIN_USERNAME, ADMIN_PASSWORD and ADMIN_SESSION_SECRET (32+ characters) in .env.local.",
-    );
-  }
-  return { username, password, secret };
+function hashToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
 }
 
-/** Constant-time string comparison (hashing first makes lengths equal). */
-function safeEqual(a: string, b: string): boolean {
-  const ha = createHmac("sha256", "compare").update(a).digest();
-  const hb = createHmac("sha256", "compare").update(b).digest();
-  return timingSafeEqual(ha, hb);
-}
+// Checked when a username doesn't exist, so a wrong username takes as long
+// as a wrong password and doesn't reveal which usernames are real.
+let dummyHash: Promise<string> | undefined;
 
-function sign(payload: string): string {
-  const { secret, password } = getConfig();
-  return createHmac("sha256", `${secret}:${password}`).update(payload).digest("base64url");
-}
+/** Returns the admin account when the username and password match, else null. */
+export async function verifyAdminCredentials(
+  username: string,
+  password: string,
+): Promise<AdminSession | null> {
+  const sql = getDb();
+  const [user] = await sql<{ id: string; username: string; password_hash: string }[]>`
+    select id, username, password_hash
+    from public.admin_users
+    where lower(username) = lower(${username})
+    limit 1
+  `;
 
-export function checkCredentials(username: string, password: string): boolean {
-  const config = getConfig();
-  // Evaluate both comparisons so timing doesn't reveal which one failed.
-  const userOk = safeEqual(username, config.username);
-  const passOk = safeEqual(password, config.password);
-  return userOk && passOk;
-}
-
-function createToken(username: string): string {
-  const payload = Buffer.from(
-    JSON.stringify({ u: username, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS }),
-  ).toString("base64url");
-  return `${payload}.${sign(payload)}`;
-}
-
-function verifyToken(token: string | undefined): AdminSession | null {
-  if (!token) return null;
-  const [payload, signature] = token.split(".");
-  if (!payload || !signature) return null;
-
-  try {
-    if (!safeEqual(signature, sign(payload))) return null;
-    const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as {
-      u?: unknown;
-      exp?: unknown;
-    };
-    if (typeof data.u !== "string" || typeof data.exp !== "number") return null;
-    if (data.exp < Math.floor(Date.now() / 1000)) return null;
-    if (data.u !== getConfig().username) return null;
-    return { username: data.u };
-  } catch {
+  if (!user) {
+    dummyHash ??= hashPassword(randomBytes(16).toString("hex"));
+    await verifyPassword(password, await dummyHash);
     return null;
   }
+
+  const ok = await verifyPassword(password, user.password_hash);
+  return ok ? { userId: user.id, username: user.username } : null;
 }
 
 /** The logged-in admin, or null. Works in pages, route handlers and actions. */
 export async function getAdminSession(): Promise<AdminSession | null> {
   const store = await cookies();
-  return verifyToken(store.get(SESSION_COOKIE)?.value);
+  const token = store.get(SESSION_COOKIE)?.value;
+  if (!token || token.length > 200) return null;
+
+  const sql = getDb();
+  const [row] = await sql<{ user_id: string; username: string }[]>`
+    select s.user_id, u.username
+    from public.admin_sessions s
+    join public.admin_users u on u.id = s.user_id
+    where s.token_hash = ${hashToken(token)} and s.expires_at > now()
+    limit 1
+  `;
+  return row ? { userId: row.user_id, username: row.username } : null;
 }
 
-export async function startAdminSession(username: string): Promise<void> {
+export async function startAdminSession(userId: string): Promise<void> {
+  const token = randomBytes(32).toString("base64url");
+  const sql = getDb();
+
+  // Tidy up expired sessions while we're here.
+  await sql`delete from public.admin_sessions where expires_at <= now()`;
+  await sql`
+    insert into public.admin_sessions (token_hash, user_id, expires_at)
+    values (${hashToken(token)}, ${userId}, now() + ${`${SESSION_TTL_SECONDS} seconds`}::interval)
+  `;
+
   const store = await cookies();
-  store.set(SESSION_COOKIE, createToken(username), {
+  store.set(SESSION_COOKIE, token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
     sameSite: "lax",
@@ -98,5 +92,9 @@ export async function startAdminSession(username: string): Promise<void> {
 
 export async function endAdminSession(): Promise<void> {
   const store = await cookies();
+  const token = store.get(SESSION_COOKIE)?.value;
+  if (token) {
+    await getDb()`delete from public.admin_sessions where token_hash = ${hashToken(token)}`;
+  }
   store.delete(SESSION_COOKIE);
 }
